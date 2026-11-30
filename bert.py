@@ -85,7 +85,7 @@ test_words = ["каравай", "дебажить", "электричество"
 
 dataset = dataset.remove_columns(
     [c for c in dataset["train"].column_names if c not in ["word",
-    "protolanguage"]]
+    "protolanguage", "lemma"]]
 )
 
 dataset = dataset.rename_column("protolanguage", "label")
@@ -110,7 +110,7 @@ training_args = TrainingArguments(
     per_device_train_batch_size=32,
     per_device_eval_batch_size=64,
 
-    num_train_epochs=100,
+    num_train_epochs=8,
     weight_decay=0.01,
 
     logging_steps=10,
@@ -134,7 +134,7 @@ sgkf = StratifiedGroupKFold(
 all_f1 = []
 general_correct_predictions = []
 
-for fold, (train_idx, val_idx) in enumerate(sgkf.split(np.zeros(len(labels)), labels)):
+for fold, (train_idx, val_idx) in enumerate(sgkf.split(np.zeros(len(labels)), labels, groups=dataset["train"]["lemma"])):
     #========== Визуализация предобученной модели ==========#
     #========== Визуализация усреднения распределения внимания по всем головам для предобуч. RuBERT ==========#
     os.makedirs("./etymology-analysis/RuBERT_attentions", exist_ok=True)
@@ -280,7 +280,7 @@ for fold, (train_idx, val_idx) in enumerate(sgkf.split(np.zeros(len(labels)), la
         train_dataset=train_dataset,
         eval_dataset=val_dataset,
         compute_metrics=compute_metrics,
-        callbacks=[EarlyStoppingCallback(early_stopping_patience=10)],
+        #callbacks=[EarlyStoppingCallback(early_stopping_patience=10)],
     )
 
     trainer.train()
