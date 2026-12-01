@@ -1,58 +1,90 @@
 import os
 
 from transformers import Trainer, AutoTokenizer, AutoModelForSequenceClassification
-from transformers import TrainingArguments, EarlyStoppingCallback
+from transformers import TrainingArguments, EarlyStoppingCallback, EvalPrediction
 from datasets import load_dataset, Dataset
 import torch.nn as nn
 import torch
 import numpy as np
+import math
 from sklearn.model_selection import StratifiedKFold, StratifiedGroupKFold
-from sklearn.metrics import accuracy_score, precision_recall_fscore_support
+from sklearn.metrics import accuracy_score, f1_score
 import matplotlib.pyplot as plt
 import random as rd
 
-class WeightedTrainer(Trainer):
-    def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
-        outputs = model(**inputs)
-        logits = outputs.logits
-        labels = inputs.get("labels")
+import torch.nn.functional as F
+from transformers import AutoModel
 
-        class_weights = torch.tensor([0.27, 0.73]).to(logits.device)
-        loss_fn = nn.CrossEntropyLoss()
-        loss = loss_fn(logits, labels)
+class EtymologyModel(nn.Module):
+    def __init__(self, model_name, num_languages, num_periods,
+                 period_loss_weight=1.0, attn_implementation=None):
+        super().__init__()
+        kwargs = {"attn_implementation": attn_implementation} if attn_implementation else {}
+        self.encoder = AutoModel.from_pretrained(model_name, **kwargs)
+        h = self.encoder.config.hidden_size
+        self.dropout = nn.Dropout(0.1)
+        self.language_head = nn.Linear(h, num_languages)
+        self.period_head = nn.Linear(h, num_periods)
+        self.period_loss_weight = period_loss_weight
 
-        return (loss, outputs) if return_outputs else loss
-    
+    @staticmethod
+    def masked_ce(logits, labels, weight=None):
+        valid = labels != -100
+        if not valid.any():
+            return logits.sum() * 0.0
+        return F.cross_entropy(logits[valid], labels[valid], weight=weight)
+
+    @property
+    def device(self):
+        return next(self.parameters()).device
+
+    def forward(self, input_ids, attention_mask=None, token_type_ids=None,
+                language_labels=None, period_labels=None,
+                output_attentions=False):
+        enc = self.encoder(
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            token_type_ids=token_type_ids,
+            output_attentions=output_attentions,
+            return_dict=True,
+        )
+        feat = self.dropout(enc.last_hidden_state[:, 0, :])
+        out = {
+            "language_logits": self.language_head(feat),
+            "period_logits": self.period_head(feat),
+        }
+        if output_attentions:
+            out["attentions"] = enc.attentions
+        if language_labels is not None and period_labels is not None:
+            out["loss"] = (
+                self.masked_ce(out["language_logits"], language_labels)
+                + self.period_loss_weight
+                * self.masked_ce(out["period_logits"], period_labels)
+            )
+        return out
+
 def compute_metrics(eval_pred):
-    logits, labels = eval_pred
-    preds = np.argmax(logits, axis=1)
+    predictions = getattr(eval_pred, "predictions", None)
+    label_ids = getattr(eval_pred, "label_ids", None)
+    if predictions is None:
+        predictions, label_ids = eval_pred
+    lang_logits, per_logits = predictions
+    lang_y, per_y = label_ids
+    lang_y, per_y = np.asarray(lang_y), np.asarray(per_y)
+    lang_pred = lang_logits.argmax(1)
+    per_pred = per_logits.argmax(1)
 
-    precision, recall, f1, _ = precision_recall_fscore_support(
-        labels,
-        preds,
-        average="binary"
-    )
-
-    acc = accuracy_score(labels, preds)
-
-    return {
-        "accuracy": acc,
-        "precision": precision,
-        "recall": recall,
-        "f1": f1,
+    m = {
+        "lang_acc": accuracy_score(lang_y, lang_pred),
+        "lang_f1_macro": f1_score(lang_y, lang_pred, average="macro"),
+        "origin_acc": ((lang_y == 0) == (lang_pred == 0)).mean(),  # старая бинарная задача
     }
-
-def replace_protoslavic(example):
-    if example["label"] == "Proto-Slavic":
-        example["label"] = "INHERITED"
-    return example
-
-def to_labels(example):
-  if example["label"] == 'INHERITED':
-    example["label"] = 0
-  else:
-    example["label"] = 1
-  return example
+    valid = per_y != -100
+    if valid.any():
+        m["period_acc"] = accuracy_score(per_y[valid], per_pred[valid])
+        m["period_f1_macro"] = f1_score(per_y[valid], per_pred[valid], average="macro")
+        m["both_acc"] = ((lang_y[valid] == lang_pred[valid]) & (per_y[valid] == per_pred[valid])).mean()
+    return m
 
 def tokenize(batch):
     return tokenizer(
@@ -83,24 +115,71 @@ words = declinable + undeclinable
 #Заимствованные корни с наследованными приставками и суффиксами. Необходимо рассмотреть распределение внимания для этих слов
 test_words = ["каравай", "дебажить", "электричество", "тональность", "штуковина", "сервак", "акк", "агриться", "залутать", "видос", "криповый", "имба"]
 
+KEEP = ["word", "lemma", "protolanguage", "borrowed_century"]
 dataset = dataset.remove_columns(
-    [c for c in dataset["train"].column_names if c not in ["word",
-    "protolanguage", "lemma"]]
+    [c for c in dataset["train"].column_names if c not in KEEP]
 )
 
-dataset = dataset.rename_column("protolanguage", "label")
+raw_langs = set(dataset["train"]["protolanguage"])
+donors = sorted(raw_langs - {"Proto-Slavic", "INHERITED"})
+assert "BORROWED" not in donors  # остатки BORROWED сюда попадать не должны
 
-dataset = dataset.map(replace_protoslavic)
-dataset = dataset.map(to_labels)
+language_to_id = {"INHERITED": 0}
+language_to_id.update({lang: i for i, lang in enumerate(donors, start=1)})
 
+def parse_century(v):
+    if v is None or (isinstance(v, str) and v.strip() == ""):
+        return None
+    v = float(v)
+    return None if (math.isnan(v) or v == -1) else int(v)
+
+centuries = sorted({
+    c for c, lang in zip(dataset["train"]["borrowed_century"],
+                         dataset["train"]["protolanguage"])
+    if lang not in ("Proto-Slavic", "INHERITED")
+    and parse_century(c) is not None
+})
+century_to_id = {c: i for i, c in enumerate(centuries)}
+id_to_century = {i: c for c, i in century_to_id.items()}
+
+def make_labels(ex):
+    lang = "INHERITED" if ex["protolanguage"] == "Proto-Slavic" else ex["protolanguage"]
+    if lang not in language_to_id:
+        raise ValueError(f"Неизвестный донор: {lang!r} (слово {ex.get('word')!r})")
+    ex["language_labels"] = language_to_id[lang]
+    c = parse_century(ex.get("borrowed_century"))
+    if c is not None and c not in century_to_id:
+        c = None
+    # для наследованных и без даты век не обучаем
+    ex["period_labels"] = -100 if (lang == "INHERITED" or c is None) else century_to_id[c]
+    return ex
+
+dataset = dataset.map(make_labels)
 dataset = dataset.map(tokenize, batched=True)
-dataset = dataset.rename_column("label", "labels")
 dataset.set_format("torch")
 
-model = AutoModelForSequenceClassification.from_pretrained(
-    model_name,
-    num_labels=2
-)
+MODEL_COLUMNS = ["input_ids", "attention_mask", "token_type_ids",
+                  "language_labels", "period_labels"]
+
+def prepare_testset(path):
+    ds = load_dataset("csv", data_files=path)["train"]
+    ds = ds.remove_columns([c for c in ds.column_names if c not in KEEP])
+    ds = ds.map(make_labels)
+    ds = ds.map(tokenize, batched=True)
+    ds = ds.select_columns([c for c in MODEL_COLUMNS if c in ds.column_names])
+    ds.set_format("torch")
+    return ds
+
+TEST_PATHS = {
+    "арабских": "datasets/dataset_arabian.csv",
+    "китайских": "datasets/dataset_chinese.csv",
+    "английских": "datasets/dataset_english.csv",
+    "французских": "datasets/dataset_french.csv",
+    "немецких": "datasets/dataset_german.csv",
+    "итальянских": "datasets/dataset_italian.csv",
+    "японских": "datasets/dataset_japanese.csv",
+    "польских": "datasets/dataset_polish.csv",
+}
 
 training_args = TrainingArguments(
     eval_strategy="epoch",
@@ -117,12 +196,18 @@ training_args = TrainingArguments(
     load_best_model_at_end=True,
 
     report_to="none",
-    optim="adamw_torch"
+    optim="adamw_torch",
+
+    label_names=["language_labels", "period_labels"],
+    remove_unused_columns=False,
+    metric_for_best_model="lang_f1_macro",
+    greater_is_better=True,
+    save_total_limit=1,
 )
 
 fold_histories = []
 
-labels = np.array(dataset["train"]["labels"])
+labels = np.array(dataset["train"]["language_labels"])
 #centuries = np.array(dataset["train"]["borrowed_century"])
 
 sgkf = StratifiedGroupKFold(
@@ -139,9 +224,10 @@ for fold, (train_idx, val_idx) in enumerate(sgkf.split(np.zeros(len(labels)), la
     #========== Визуализация усреднения распределения внимания по всем головам для предобуч. RuBERT ==========#
     os.makedirs("./etymology-analysis/RuBERT_attentions", exist_ok=True)
 
-    model = AutoModelForSequenceClassification.from_pretrained(
+    model = EtymologyModel(
         model_name,
-        num_labels=2,
+        num_languages=len(language_to_id),
+        num_periods=len(century_to_id),
         attn_implementation="eager",
     )
 
@@ -154,12 +240,12 @@ for fold, (train_idx, val_idx) in enumerate(sgkf.split(np.zeros(len(labels)), la
 
     inputs = {k: v.to(model.device) for k, v in inputs.items()}
 
-    outputs = model(
-        **inputs,
-        output_attentions=True
-    )
 
-    attentions = outputs.attentions
+    model.eval()
+    with torch.no_grad():
+        outputs = model(**inputs, output_attentions=True)
+
+    attentions = outputs["attentions"]
 
     layer = -1
     head = 0
@@ -223,12 +309,14 @@ for fold, (train_idx, val_idx) in enumerate(sgkf.split(np.zeros(len(labels)), la
 
     inputs = {k: v.to(model.device) for k, v in inputs.items()}
 
-    outputs = model(
-        **inputs,
-        output_attentions=True,
-    )
+    model.eval()
+    with torch.no_grad():
+        outputs = model(
+            **inputs,
+            output_attentions=True,
+        )
 
-    attentions = outputs.attentions
+    attentions = outputs["attentions"]
     for i, w in enumerate(test_words):
         plt.figure()
         attn = attentions[layer][i].mean(dim=0).detach().cpu().numpy()
@@ -268,13 +356,11 @@ for fold, (train_idx, val_idx) in enumerate(sgkf.split(np.zeros(len(labels)), la
 
     print(f"\n===== Fold {fold+1} =====")
 
-    train_dataset = dataset["train"].select(train_idx)
-    val_dataset = dataset["train"].select(val_idx)
+    cols = [c for c in MODEL_COLUMNS if c in dataset["train"].column_names]
+    train_dataset = dataset["train"].select(train_idx).select_columns(cols)
+    val_dataset = dataset["train"].select(val_idx).select_columns(cols)
 
-    train_dataset = train_dataset.remove_columns(["word"])
-    val_dataset = val_dataset.remove_columns(["word"])
-
-    trainer = WeightedTrainer(
+    trainer = Trainer(
         model=model,
         args=training_args,
         train_dataset=train_dataset,
@@ -292,115 +378,27 @@ for fold, (train_idx, val_idx) in enumerate(sgkf.split(np.zeros(len(labels)), la
     f1_scores = []
 
     for record in history:
-        if "eval_f1" in record:
+        if "eval_lang_f1_macro" in record:
             epochs.append(record["epoch"])
-            f1_scores.append(record["eval_f1"])
+            f1_scores.append(record["eval_lang_f1_macro"])
 
     fold_histories.append((epochs, f1_scores))
 
     metrics = trainer.evaluate()
 
-    fold_f1 = metrics["eval_f1"]
+    fold_f1 = metrics["eval_lang_f1_macro"]
     print("Fold F1:", fold_f1)
 
     all_f1.append(fold_f1)
 
-    #Устанавливаем тестовые датасеты, чтобы проверить, насколько хорошо модель определяет конкретные заимствования
-    arabian_testset = load_dataset('csv', data_files='datasets/dataset_arabian.csv')['train']
-    chinese_testset = load_dataset('csv', data_files='datasets/dataset_chinese.csv')['train']
-    english_testset = load_dataset('csv', data_files='datasets/dataset_english.csv')['train']
-    french_testset = load_dataset('csv', data_files='datasets/dataset_french.csv')['train']
-    german_testset = load_dataset('csv', data_files='datasets/dataset_german.csv')['train']
-    italian_testset = load_dataset('csv', data_files='datasets/dataset_italian.csv')['train']
-    japanese_testset = load_dataset('csv', data_files='datasets/dataset_japanese.csv')['train']
-    polish_testset = load_dataset('csv', data_files='datasets/dataset_polish.csv')['train']
-
-    #Приводим датасеты к требуемому для теста виду
-    arabian_testset = arabian_testset.map(tokenize, batched=True)
-    arabian_testset.set_format("torch")
-    arabian_testset = arabian_testset.remove_columns(['word',"Unnamed: 0"])
-    arabian_testset = arabian_testset.rename_column('protolanguage','label')
-    arabian_testset = arabian_testset.map(replace_protoslavic)
-    arabian_testset = arabian_testset.map(to_labels)
-
-    chinese_testset = chinese_testset.map(tokenize, batched=True)
-    chinese_testset.set_format("torch")
-    chinese_testset = chinese_testset.remove_columns(["word","Unnamed: 0"])
-    chinese_testset = chinese_testset.rename_column('protolanguage','label')
-    chinese_testset = chinese_testset.map(replace_protoslavic)
-    chinese_testset = chinese_testset.map(to_labels)
-
-    english_testset = english_testset.map(tokenize, batched=True)
-    english_testset.set_format("torch")
-    english_testset = english_testset.remove_columns(['word', "Unnamed: 0"])
-    english_testset = english_testset.rename_column('protolanguage','label')
-    english_testset = english_testset.map(replace_protoslavic)
-    english_testset = english_testset.map(to_labels)
-
-    french_testset = french_testset.map(tokenize, batched=True)
-    french_testset.set_format("torch")
-    french_testset = french_testset.remove_columns(['word',"Unnamed: 0"])
-    french_testset = french_testset.rename_column('protolanguage','label')
-    french_testset = french_testset.map(replace_protoslavic)
-    french_testset = french_testset.map(to_labels)
-
-    german_testset = german_testset.map(tokenize, batched=True)
-    german_testset.set_format("torch")
-    german_testset = german_testset.remove_columns(['word',"Unnamed: 0"])
-    german_testset = german_testset.rename_column('protolanguage','label')
-    german_testset = german_testset.map(replace_protoslavic)
-    german_testset = german_testset.map(to_labels)
-
-    italian_testset = italian_testset.map(tokenize, batched=True)
-    italian_testset.set_format("torch")
-    italian_testset = italian_testset.remove_columns(['word',"Unnamed: 0"])
-    italian_testset = italian_testset.rename_column('protolanguage','label')
-    italian_testset = italian_testset.map(replace_protoslavic)
-    italian_testset = italian_testset.map(to_labels)
-
-    japanese_testset = japanese_testset.map(tokenize, batched=True)
-    japanese_testset.set_format("torch")
-    japanese_testset = japanese_testset.remove_columns(['word',"Unnamed: 0"])
-    japanese_testset = japanese_testset.rename_column('protolanguage','label')
-    japanese_testset = japanese_testset.map(replace_protoslavic)
-    japanese_testset = japanese_testset.map(to_labels)
-
-    polish_testset = polish_testset.map(tokenize, batched=True)
-    polish_testset.set_format("torch")
-    polish_testset = polish_testset.remove_columns(['word',"Unnamed: 0"])
-    polish_testset = polish_testset.rename_column('protolanguage','label')
-    polish_testset = polish_testset.map(replace_protoslavic)
-    polish_testset = polish_testset.map(to_labels)
-
-    # предсказания
-    predictions_arabian = trainer.predict(arabian_testset)
-    predictions_chinese = trainer.predict(chinese_testset)
-    predictions_english = trainer.predict(english_testset)
-    predictions_french = trainer.predict(french_testset)
-    predictions_german = trainer.predict(german_testset)
-    predictions_italian = trainer.predict(italian_testset)
-    predictions_japanese = trainer.predict(japanese_testset)
-    predictions_polish = trainer.predict(polish_testset)
-
-    print("Точность определения арабских заимств.:", compute_metrics((predictions_arabian.predictions,predictions_arabian.label_ids)))
-    print("Точность определения китайских заимств.:", compute_metrics((predictions_chinese.predictions,predictions_chinese.label_ids)))
-    print("Точность определения английских заимств.:", compute_metrics((predictions_english.predictions,predictions_english.label_ids)))
-    print("Точность определения французских заимств.:", compute_metrics((predictions_french.predictions,predictions_french.label_ids)))
-    print("Точность определения немецких заимств.:", compute_metrics((predictions_german.predictions,predictions_german.label_ids)))
-    print("Точность определения итальянских заимтсв.:", compute_metrics((predictions_italian.predictions,predictions_italian.label_ids)))
-    print("Точность определения японских заимств.:", compute_metrics((predictions_japanese.predictions,predictions_japanese.label_ids)))
-    print("Точность определения польских заимств.:", compute_metrics((predictions_polish.predictions,predictions_polish.label_ids)))
-
-    general_correct_predictions.append(
-        (predictions_arabian.predictions.argmax(axis=1) == predictions_arabian.label_ids).sum().item()+
-        (predictions_chinese.predictions.argmax(axis=1) == predictions_chinese.label_ids).sum().item()+
-        (predictions_english.predictions.argmax(axis=1) == predictions_english.label_ids).sum().item()+
-        (predictions_french.predictions.argmax(axis=1) == predictions_french.label_ids).sum().item()+
-        (predictions_german.predictions.argmax(axis=1) == predictions_german.label_ids).sum().item()+
-        (predictions_italian.predictions.argmax(axis=1) == predictions_italian.label_ids).sum().item()+
-        (predictions_japanese.predictions.argmax(axis=1) == predictions_japanese.label_ids).sum().item()+
-        (predictions_polish.predictions.argmax(axis=1) == predictions_polish.label_ids).sum().item()
-    )
+    # Тестовые наборы по донорам
+    correct_total = 0
+    for name, path in TEST_PATHS.items():
+        pred = trainer.predict(prepare_testset(path))
+        res = compute_metrics(EvalPrediction(predictions=pred.predictions, label_ids=pred.label_ids))
+        print(f"Метрики для {name} заимствований:", res)
+        correct_total += int((pred.predictions[0].argmax(1) == pred.label_ids[0]).sum())
+    general_correct_predictions.append(correct_total)
 
     #===== Визуализация дообученной модели =====#
     #===== Визуализация усреднений распределений внимания по всем словам на дообученной модели =====#
@@ -413,12 +411,11 @@ for fold, (train_idx, val_idx) in enumerate(sgkf.split(np.zeros(len(labels)), la
 
     inputs = {k: v.to(model.device) for k, v in inputs.items()}
 
-    outputs = model(
-        **inputs,
-        output_attentions=True
-    )
+    model.eval()
+    with torch.no_grad():
+        outputs = model(**inputs, output_attentions=True)
 
-    attentions = outputs.attentions
+    attentions = outputs["attentions"]
 
     layer = -1
     head = 0
@@ -483,12 +480,14 @@ for fold, (train_idx, val_idx) in enumerate(sgkf.split(np.zeros(len(labels)), la
 
     inputs = {k: v.to(model.device) for k, v in inputs.items()}
 
-    outputs = model(
-        **inputs,
-        output_attentions=True
-    )
+    model.eval()
+    with torch.no_grad():
+        outputs = model(
+            **inputs,
+            output_attentions=True
+        )
 
-    attentions = outputs.attentions
+    attentions = outputs["attentions"]
 
     for i, w in enumerate(test_words):
         plt.figure()
